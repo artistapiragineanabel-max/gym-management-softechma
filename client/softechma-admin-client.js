@@ -26,4 +26,10 @@ export class SoftechmaAdminApi {
   issueLicense(data) { return this.request('/softechma/licenses', { method: 'POST', body: data }); }
   updateGym(id, changes) { return this.request(`/softechma/gyms/${encodeURIComponent(id)}`, { method: 'PATCH', body: changes }); }
   updateLicense(id, changes) { return this.request(`/softechma/licenses/${encodeURIComponent(id)}`, { method: 'PATCH', body: changes }); }
+createTrial(data) {
+  return this.request('/softechma/trials', {
+    method: 'POST',
+    body: data
+  });
+}
 }
