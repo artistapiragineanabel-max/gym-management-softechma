@@ -8,7 +8,7 @@ CREATE INDEX IF NOT EXISTS memberships_gym_student_dates_idx ON memberships(gym_
 CREATE INDEX IF NOT EXISTS memberships_gym_status_end_idx ON memberships(gym_id,status,ends_on);
 CREATE INDEX IF NOT EXISTS debts_gym_student_status_idx ON debts(gym_id,student_id,status,created_at DESC);
 CREATE INDEX IF NOT EXISTS debts_gym_due_date_idx ON debts(gym_id,due_date) WHERE status='open';
-
+CREATE UNIQUE INDEX IF NOT EXISTS debts_gym_id_id_unique ON debts(gym_id,id);
 -- Garantiza que una deuda solo pueda asociarse a una membresía del mismo gimnasio.
 DO $$ BEGIN
  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='debts_membership_same_gym_fk') THEN
