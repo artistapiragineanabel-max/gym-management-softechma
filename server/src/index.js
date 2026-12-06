@@ -6,6 +6,8 @@ if(!JWT_SECRET||JWT_SECRET.length<32) throw new Error('JWT_SECRET debe tener al 
 app.disable('x-powered-by'); app.use(helmet()); app.use(cors({origin:(process.env.CORS_ORIGIN||'').split(',').map(x=>x.trim()).filter(Boolean),credentials:true})); app.use(express.json({limit:'1mb'}));
 app.use('/api/auth',rateLimit({windowMs:15*60*1000,limit:30,standardHeaders:true,legacyHeaders:false}));
 const sensitiveActionLimiter=rateLimit({windowMs:60*60*1000,limit:10,standardHeaders:true,legacyHeaders:false});
+const adminRoles = ['owner', 'admin'];
+const writeRoles = ['owner', 'admin', 'employee', 'instructor'];
 app.get('/api/health',async(_req,res)=>{try{await pool.query('SELECT 1');res.json({ok:true,service:'GYM MANAGEMENT API',database:'connected'});}catch{res.status(503).json({ok:false,database:'unavailable'});}});
 const tokenFor=u=>jwt.sign({sub:u.id,gymId:u.gym_id,role:u.role,studentId:u.student_id||null},JWT_SECRET,{expiresIn:'8h',issuer:'softechma-gym-management',audience:'gym-management-client'});
 async function auth(req,res,next){try{const h=req.headers.authorization||'';const token=h.startsWith('Bearer ')?h.slice(7):'';const p=jwt.verify(token,JWT_SECRET,{issuer:'softechma-gym-management',audience:'gym-management-client'});const q=await pool.query('SELECT u.id,u.gym_id,u.username,u.full_name,u.role,u.permissions,u.active,u.student_id,g.status AS gym_status,l.status AS license_status,l.expires_at FROM users u JOIN gyms g ON g.id=u.gym_id JOIN licenses l ON l.gym_id=g.id WHERE u.id=$1',[p.sub]);if(!q.rowCount||!q.rows[0].active||q.rows[0].gym_status!=='active'||q.rows[0].license_status!=='active'||(q.rows[0].expires_at&&new Date(q.rows[0].expires_at)<new Date()))return res.status(403).json({error:'Cuenta o licencia no habilitada.'});req.user=q.rows[0];
@@ -169,7 +171,73 @@ app.post('/api/payments',auth,async(req,res)=>{if(!writeRoles.includes(req.user.
 
 
 // --- SOFTECHMA platform licensing (one-time license issuance and activation) ---
-const platformAdmin=(req,res,next)=>{const expected=Buffer.from(process.env.PLATFORM_ADMIN_KEY||'');const supplied=Buffer.from(String(req.headers['x-platform-admin-key']||''));if(expected.length<32||supplied.length!==expected.length||!crypto.timingSafeEqual(supplied,expected))return res.status(403).json({error:'Acceso reservado a la administración de SOFTECHMA.'});next();};
+const platformLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+app.post('/api/softechma/session', platformLoginLimiter, (req, res) => {
+  const parsed = z.object({
+    adminKey: z.string().min(32).max(500)
+  }).safeParse(req.body);
+
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Datos de acceso inválidos.' });
+  }
+
+  const expected = Buffer.from(process.env.PLATFORM_ADMIN_KEY || '');
+  const supplied = Buffer.from(parsed.data.adminKey);
+
+  if (
+    expected.length < 32 ||
+    supplied.length !== expected.length ||
+    !crypto.timingSafeEqual(supplied, expected)
+  ) {
+    return res.status(403).json({
+      error: 'Clave de administración incorrecta.'
+    });
+  }
+
+  const token = jwt.sign(
+    { scope: 'platform-admin' },
+    JWT_SECRET,
+    {
+      subject: 'softechma-admin',
+      issuer: 'softechma-platform',
+      audience: 'softechma-admin',
+      expiresIn: '30m'
+    }
+  );
+
+  return res.json({ token, expiresIn: 1800 });
+});
+
+const platformAdmin = (req, res, next) => {
+  try {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ')
+      ? header.slice(7)
+      : '';
+
+    const payload = jwt.verify(token, JWT_SECRET, {
+      issuer: 'softechma-platform',
+      audience: 'softechma-admin'
+    });
+
+    if (payload.scope !== 'platform-admin') {
+      throw new Error('Permiso inválido');
+    }
+
+    req.platformAdmin = true;
+    next();
+  } catch {
+    return res.status(403).json({
+      error: 'Acceso reservado a la administración de SOFTECHMA.'
+    });
+  }
+};
 const hashLicense=k=>crypto.createHash('sha256').update(k).digest('hex');
 app.post('/api/softechma/licenses',platformAdmin,async(req,res)=>{try{const b=z.object({edition:z.enum(['STANDARD','PRO','ENTERPRISE']).default('STANDARD'),maxUsers:z.number().int().min(1).max(10000).default(25),notes:z.string().max(500).optional()}).parse(req.body);const raw='SOFT-GYM-'+crypto.randomBytes(24).toString('hex').toUpperCase();const q=await pool.query("INSERT INTO license_keys(key_hash,product,edition,max_users,notes,status) VALUES($1,'GYM_MANAGEMENT',$2,$3,$4,'issued') RETURNING id,product,edition,max_users,status,created_at",[hashLicense(raw),b.edition,b.maxUsers,b.notes||null]);res.status(201).json({license:q.rows[0],licenseKey:raw,warning:'Copiá y guardá esta clave: se muestra una sola vez.'});}catch(e){res.status(400).json({error:e.issues?.[0]?.message||'No se pudo emitir la licencia.'});}});
 app.get('/api/softechma/licenses',platformAdmin,async(_req,res)=>{const q=await pool.query('SELECT id,product,edition,max_users,status,created_at,activated_at,activated_gym_id,notes FROM license_keys ORDER BY created_at DESC LIMIT 500');res.json({items:q.rows});});
@@ -214,7 +282,100 @@ app.patch('/api/softechma/gyms/:id',platformAdmin,async(req,res)=>{
   }catch(e){if(e?.name==='ZodError')return res.status(400).json({error:e.issues?.[0]?.message||'Datos inválidos.'});throw e;}
 });
 
+// --- SOFTECHMA: creación de cuentas de prueba por 72 horas ---
+app.post('/api/softechma/trials', sensitiveActionLimiter, platformAdmin, async (req, res) => {
+  let c;
+  try {
+    const b = z.object({
+      gymName: z.string().trim().min(2).max(120)
+    }).strict().parse(req.body);
+
+    const slug = 'prueba-' + crypto.randomBytes(6).toString('hex');
+    const username = 'prueba-' + crypto.randomBytes(4).toString('hex');
+    const password = crypto.randomBytes(18).toString('base64url');
+    const trialSecret = crypto.randomBytes(32).toString('hex');
+    const licenseHash = crypto.createHash('sha256').update(trialSecret).digest('hex');
+
+    c = await pool.connect();
+    await c.query('BEGIN');
+
+    const gym = await c.query(
+      `INSERT INTO gyms(name,slug,currency)
+       VALUES($1,$2,'ARS') RETURNING id,name,slug`,
+      [b.gymName, slug]
+    );
+
+    const user = await c.query(
+      `INSERT INTO users(gym_id,username,full_name,password_hash,role,permissions)
+       VALUES($1,$2,'Administrador de prueba',$3,'admin',$4)
+       RETURNING id,username,role`,
+      [gym.rows[0].id, username, await bcrypt.hash(password, 12), JSON.stringify(['*'])]
+    );
+
+    const license = await c.query(
+      `INSERT INTO licenses(
+        gym_id,license_hash,product,edition,status,
+        issued_at,activated_at,expires_at,max_users,metadata
+      )
+      VALUES($1,$2,'GYM_MANAGEMENT','STANDARD','active',
+        now(),now(),now() + interval '72 hours',25,$3)
+      RETURNING expires_at`,
+      [gym.rows[0].id, licenseHash, JSON.stringify({trial: true, trialHours: 72})]
+    );
+
+    await c.query('COMMIT');
+
+    res.status(201).json({
+      message: 'Cuenta de prueba creada por 72 horas.',
+      gym: gym.rows[0],
+      user: user.rows[0],
+      password,
+      expiresAt: license.rows[0].expires_at,
+      warning: 'Guardá estas credenciales: la contraseña se muestra una sola vez.'
+    });
+  } catch (e) {
+    if (c) await c.query('ROLLBACK');
+    if (e?.name === 'ZodError') {
+      return res.status(400).json({error: e.issues?.[0]?.message || 'Datos inválidos.'});
+    }
+    if (e?.code === '23505') {
+      return res.status(409).json({error: 'No se pudo generar un identificador único. Intentá nuevamente.'});
+    }
+    throw e;
+  } finally {
+    c?.release();
+  }
+});
+
 app.post('/api/license/activate',sensitiveActionLimiter,async(req,res)=>{try{const b=z.object({licenseKey:z.string().min(20).max(200),gymName:z.string().min(2).max(120),slug:z.string().regex(/^[a-z0-9-]{2,60}$/),username:z.string().min(3).max(60),fullName:z.string().min(2).max(120),password:z.string().min(12).max(200),currency:z.string().length(3).default('ARS')}).parse(req.body);const c=await pool.connect();try{await c.query('BEGIN');const key=await c.query("SELECT * FROM license_keys WHERE key_hash=$1 AND status='issued' AND (expires_at IS NULL OR expires_at>now()) FOR UPDATE",[hashLicense(b.licenseKey)]);if(!key.rowCount){await c.query('ROLLBACK');return res.status(403).json({error:'Licencia inválida, vencida o ya utilizada.'});}const g=(await c.query('INSERT INTO gyms(name,slug,currency) VALUES($1,$2,$3) RETURNING id',[b.gymName,b.slug,b.currency])).rows[0];const u=(await c.query("INSERT INTO users(gym_id,username,full_name,password_hash,role,permissions) VALUES($1,$2,$3,$4,'owner',$5) RETURNING id,username,full_name,role,permissions",[g.id,b.username,b.fullName,await bcrypt.hash(b.password,12),JSON.stringify(['*'])])).rows[0];await c.query("INSERT INTO licenses(gym_id,license_hash,product,edition,status,activated_at,max_users,metadata) VALUES($1,$2,$3,$4,'active',now(),$5,$6)",[g.id,hashLicense(b.licenseKey),key.rows[0].product,key.rows[0].edition,key.rows[0].max_users,JSON.stringify({licenseKeyId:key.rows[0].id})]);await c.query("UPDATE license_keys SET status='activated',activated_at=now(),activated_gym_id=$2,updated_at=now() WHERE id=$1",[key.rows[0].id,g.id]);await c.query('COMMIT');res.status(201).json({message:'Licencia activada e instalación creada.',gym:{id:g.id,slug:b.slug,name:b.gymName},owner:{id:u.id,username:u.username,role:u.role}});}catch(e){await c.query('ROLLBACK');if(e.code==='23505')return res.status(409).json({error:'El identificador del gimnasio o usuario ya existe.'});throw e;}finally{c.release();}}catch(e){res.status(400).json({error:e.issues?.[0]?.message||'No se pudo activar la licencia.'});}});
+
+// Listar cuentas de prueba de SOFTECHMA
+app.get('/api/softechma/trials', sensitiveActionLimiter, platformAdmin, async (req, res) => {
+  const result = await pool.query(`
+    SELECT
+      g.id AS gym_id,
+      g.name AS gym_name,
+      g.slug,
+      u.id AS user_id,
+      u.username,
+      u.active AS user_active,
+      l.status AS license_status,
+      l.issued_at,
+      l.expires_at,
+      CASE
+        WHEN l.status <> 'active' THEN l.status
+        WHEN l.expires_at <= now() THEN 'expired'
+        ELSE 'active'
+      END AS trial_status
+    FROM licenses l
+    JOIN gyms g ON g.id = l.gym_id
+    JOIN users u ON u.gym_id = g.id AND u.role = 'admin'
+    WHERE l.metadata->>'trial' = 'true'
+    ORDER BY l.issued_at DESC
+  `);
+
+  res.json({ trials: result.rows });
+});
 
 app.get('/api/license/status',auth,async(req,res)=>{const q=await pool.query('SELECT product,edition,status,issued_at,activated_at,expires_at,max_users FROM licenses WHERE gym_id=$1',[req.user.gym_id]);res.json(q.rows[0]||{status:'missing'});});
 
