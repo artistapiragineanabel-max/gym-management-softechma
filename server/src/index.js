@@ -171,7 +171,73 @@ app.post('/api/payments',auth,async(req,res)=>{if(!writeRoles.includes(req.user.
 
 
 // --- SOFTECHMA platform licensing (one-time license issuance and activation) ---
-const platformAdmin=(req,res,next)=>{const expected=Buffer.from(process.env.PLATFORM_ADMIN_KEY||'');const supplied=Buffer.from(String(req.headers['x-platform-admin-key']||''));if(expected.length<32||supplied.length!==expected.length||!crypto.timingSafeEqual(supplied,expected))return res.status(403).json({error:'Acceso reservado a la administración de SOFTECHMA.'});next();};
+const platformLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+app.post('/api/softechma/session', platformLoginLimiter, (req, res) => {
+  const parsed = z.object({
+    adminKey: z.string().min(32).max(500)
+  }).safeParse(req.body);
+
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Datos de acceso inválidos.' });
+  }
+
+  const expected = Buffer.from(process.env.PLATFORM_ADMIN_KEY || '');
+  const supplied = Buffer.from(parsed.data.adminKey);
+
+  if (
+    expected.length < 32 ||
+    supplied.length !== expected.length ||
+    !crypto.timingSafeEqual(supplied, expected)
+  ) {
+    return res.status(403).json({
+      error: 'Clave de administración incorrecta.'
+    });
+  }
+
+  const token = jwt.sign(
+    { scope: 'platform-admin' },
+    JWT_SECRET,
+    {
+      subject: 'softechma-admin',
+      issuer: 'softechma-platform',
+      audience: 'softechma-admin',
+      expiresIn: '30m'
+    }
+  );
+
+  return res.json({ token, expiresIn: 1800 });
+});
+
+const platformAdmin = (req, res, next) => {
+  try {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ')
+      ? header.slice(7)
+      : '';
+
+    const payload = jwt.verify(token, JWT_SECRET, {
+      issuer: 'softechma-platform',
+      audience: 'softechma-admin'
+    });
+
+    if (payload.scope !== 'platform-admin') {
+      throw new Error('Permiso inválido');
+    }
+
+    req.platformAdmin = true;
+    next();
+  } catch {
+    return res.status(403).json({
+      error: 'Acceso reservado a la administración de SOFTECHMA.'
+    });
+  }
+};
 const hashLicense=k=>crypto.createHash('sha256').update(k).digest('hex');
 app.post('/api/softechma/licenses',platformAdmin,async(req,res)=>{try{const b=z.object({edition:z.enum(['STANDARD','PRO','ENTERPRISE']).default('STANDARD'),maxUsers:z.number().int().min(1).max(10000).default(25),notes:z.string().max(500).optional()}).parse(req.body);const raw='SOFT-GYM-'+crypto.randomBytes(24).toString('hex').toUpperCase();const q=await pool.query("INSERT INTO license_keys(key_hash,product,edition,max_users,notes,status) VALUES($1,'GYM_MANAGEMENT',$2,$3,$4,'issued') RETURNING id,product,edition,max_users,status,created_at",[hashLicense(raw),b.edition,b.maxUsers,b.notes||null]);res.status(201).json({license:q.rows[0],licenseKey:raw,warning:'Copiá y guardá esta clave: se muestra una sola vez.'});}catch(e){res.status(400).json({error:e.issues?.[0]?.message||'No se pudo emitir la licencia.'});}});
 app.get('/api/softechma/licenses',platformAdmin,async(_req,res)=>{const q=await pool.query('SELECT id,product,edition,max_users,status,created_at,activated_at,activated_gym_id,notes FROM license_keys ORDER BY created_at DESC LIMIT 500');res.json({items:q.rows});});
